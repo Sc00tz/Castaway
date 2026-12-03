@@ -17,7 +17,9 @@ use crate::{
     AppState,
 };
 
-const ARTWORK_DIR: &str = "_artwork";
+/// Folder under the local-media root for podcast covers; the one folder served as plain files
+/// (see `local_artwork_service` in lib.rs).
+pub(crate) const ARTWORK_DIR: &str = "_artwork";
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "ogg", "flac", "wav", "aac", "opus"];
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -483,7 +485,6 @@ pub async fn add_local_podcast_artwork(
     let mut podcast_id: Option<i32> = None;
     let mut user_id: Option<i32> = None;
     let mut artwork_data: Option<Vec<u8>> = None;
-    let mut artwork_ext = "jpg".to_string();
 
     while let Some(field) = multipart
         .next_field()
@@ -509,17 +510,8 @@ pub async fn add_local_podcast_artwork(
                 user_id = text.parse::<i32>().ok();
             }
             "artwork" => {
-                // Detect extension from content type or filename
-                if let Some(ct) = field.content_type() {
-                    if ct.contains("png") {
-                        artwork_ext = "png".to_string();
-                    }
-                }
-                if let Some(filename) = field.file_name() {
-                    if let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) {
-                        artwork_ext = ext.to_lowercase();
-                    }
-                }
+                // The file's type, and so the extension it's stored under, is read from its
+                // bytes below; the client's filename and content type are not trusted.
                 let data = field
                     .bytes()
                     .await
@@ -544,17 +536,15 @@ pub async fn add_local_podcast_artwork(
         return Err(AppError::forbidden("You can only update your own podcasts"));
     }
 
-    // Validate it's actually an image (check magic bytes)
-    if data.len() < 4 {
-        return Err(AppError::bad_request("Invalid image file"));
-    }
-    let is_jpeg = data.starts_with(&[0xFF, 0xD8, 0xFF]);
-    let is_png = data.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
-    let is_gif = data.starts_with(b"GIF");
-    let is_webp = data.len() >= 12 && &data[8..12] == b"WEBP";
-    if !is_jpeg && !is_png && !is_gif && !is_webp {
-        return Err(AppError::bad_request("File does not appear to be a valid image"));
-    }
+    // The podcast has to be this user's before anything is written: the file is named after
+    // the podcast id, so writing first would let one user replace another's cover.
+    crate::handlers::require_podcast_owner(&state, user_id, podcast_id).await?;
+
+    // The stored extension comes from the image's own bytes. Files under /api/local-media are
+    // served with the content type their extension implies, so a client-chosen extension (say
+    // .html) would turn an "image" into a page on the API's origin.
+    let artwork_ext = image_extension(&data)
+        .ok_or_else(|| AppError::bad_request("File does not appear to be a valid image"))?;
 
     let artwork_dir = ensure_artwork_dir()?;
     let filename = format!("podcast_{}.{}", podcast_id, artwork_ext);
@@ -573,6 +563,22 @@ pub async fn add_local_podcast_artwork(
         "detail": "Artwork updated successfully",
         "artwork_url": artwork_url
     })))
+}
+
+/// The extension an uploaded image is stored under, from its leading bytes: JPEG, PNG, GIF or
+/// WebP, the formats accepted as artwork. None for anything else.
+pub(crate) fn image_extension(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 // Count immediate audio files in a directory (non-recursive)
@@ -731,4 +737,26 @@ pub async fn list_local_directories(
         "current_path": current_path,
         "directories": directories,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_extension;
+
+    #[test]
+    fn artwork_type_comes_from_the_bytes() {
+        assert_eq!(image_extension(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]), Some("jpg"));
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\n...."), Some("png"));
+        assert_eq!(image_extension(b"GIF89a<script>alert(1)</script>"), Some("gif"));
+        assert_eq!(image_extension(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("webp"));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        assert_eq!(image_extension(b""), None);
+        assert_eq!(image_extension(b"GIF"), None);
+        assert_eq!(image_extension(b"<html><script>alert(1)</script></html>"), None);
+        assert_eq!(image_extension(b"\x89PNG"), None);
+        assert_eq!(image_extension(b"RIFF\x00\x00\x00\x00WAVEfmt "), None);
+    }
 }

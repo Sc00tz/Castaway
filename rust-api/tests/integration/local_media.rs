@@ -5,6 +5,7 @@ use std::path::Path;
 use id3::TagLike;
 
 use crate::harness::files::{local_media_folder, mp3_bytes};
+use crate::harness::http::TestResponse;
 use crate::harness::*;
 
 fn add_track(dir: &Path, file: &str, title: &str) {
@@ -174,4 +175,97 @@ async fn a_cover_in_the_folder_becomes_the_artwork() {
     let served = app.get(&artwork).send().await;
     served.assert_ok();
     assert_eq!(served.body, [0xFF, 0xD8, 0xFF, 0xD9]);
+}
+
+const BOUNDARY: &str = "castawayartworkboundary";
+const MULTIPART: &str = "multipart/form-data; boundary=castawayartworkboundary";
+
+/// The form `add_local_podcast_artwork` takes, with the file under whatever name the client picks.
+fn artwork_upload(podcast_id: i32, user_id: i32, filename: &str, content: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"podcast_id\"\r\n\r\n{podcast_id}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"user_id\"\r\n\r\n{user_id}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"artwork\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(content);
+    body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+fn header<'a>(response: &'a TestResponse, name: &str) -> Option<&'a str> {
+    response.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploaded_artwork_is_stored_as_what_it_is_not_what_it_is_called() {
+    let app = TestApp::new().await;
+    let user = app.user("curator").await;
+    let name = format!("artwork-{}", app.tag);
+    let dir = local_media_folder(&name);
+    add_track(&dir, "one.mp3", "Track One");
+    let pod = add_podcast(&app, &user, &name).await;
+
+    // A GIF header followed by a page, uploaded as "x.html": it's a GIF, and is served as one,
+    // never as a page on the API's origin.
+    let mut page = b"GIF89a".to_vec();
+    page.extend_from_slice(b"<script>alert(1)</script>");
+    let body = app
+        .post("/api/data/add_local_podcast_artwork")
+        .key(&user)
+        .raw_body(artwork_upload(pod, user.id, "x.html", &page), MULTIPART)
+        .send()
+        .await
+        .ok_json();
+    let url = body["artwork_url"].as_str().unwrap_or_else(|| panic!("no artwork_url in {body}")).to_string();
+    assert!(url.ends_with(&format!("/_artwork/podcast_{pod}.gif")), "{url}");
+
+    let served = app.get(&url).send().await;
+    served.assert_ok();
+    assert_eq!(served.body, page);
+    assert_eq!(header(&served, "content-type"), Some("image/gif"));
+    assert_eq!(header(&served, "x-content-type-options"), Some("nosniff"));
+    assert!(header(&served, "content-security-policy").is_some_and(|csp| csp.contains("sandbox")));
+
+    // Not an image at all, whatever it's called.
+    app.post("/api/data/add_local_podcast_artwork")
+        .key(&user)
+        .raw_body(artwork_upload(pod, user.id, "cover.png", b"<html><script>alert(1)</script></html>"), MULTIPART)
+        .send()
+        .await
+        .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artwork_can_only_be_set_on_your_own_podcast() {
+    let app = TestApp::new().await;
+    let owner = app.user("owner").await;
+    let other = app.user("other").await;
+    let name = format!("owned-{}", app.tag);
+    let dir = local_media_folder(&name);
+    add_track(&dir, "one.mp3", "Track One");
+    let pod = add_podcast(&app, &owner, &name).await;
+
+    // Someone else's podcast looks missing, and nothing is written for it.
+    app.post("/api/data/add_local_podcast_artwork")
+        .key(&other)
+        .raw_body(artwork_upload(pod, other.id, "cover.png", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]), MULTIPART)
+        .send()
+        .await
+        .assert_status(404);
+    app.get(&format!("/api/local-media/_artwork/podcast_{pod}.png")).send().await.assert_status(404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audio_itself_is_not_served_as_plain_files() {
+    let app = TestApp::new().await;
+    let user = app.user("curator").await;
+    let name = format!("private-{}", app.tag);
+    let dir = local_media_folder(&name);
+    add_track(&dir, "one.mp3", "Track One");
+    add_podcast(&app, &user, &name).await;
+
+    // Only covers are public; the files play through stream_episode, which checks the key.
+    app.get(&format!("/api/local-media/{name}/one.mp3")).send().await.assert_status(404);
+    app.get(&format!("/api/local-media/{name}/one.mp3")).key(&user).send().await.assert_status(404);
 }

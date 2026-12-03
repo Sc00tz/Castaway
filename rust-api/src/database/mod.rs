@@ -42,7 +42,7 @@ mod transcripts;
 pub use transcripts::{TranscriptMatch, TranscriptSearchEpisode};
 mod youtube;
 mod rss;
-mod gpodder;
+pub mod gpodder;
 mod backup;
 mod shared_episodes;
 mod recommendations;
