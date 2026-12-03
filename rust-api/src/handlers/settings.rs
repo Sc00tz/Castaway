@@ -2270,8 +2270,8 @@ pub async fn initiate_nextcloud_login(
     }
 
     let login_data = state.db_pool.initiate_nextcloud_login(request.user_id, &request.nextcloud_url).await?;
-    
-    Ok(Json(login_data.raw_response))
+
+    Ok(Json(login_data.to_json()))
 }
 
 // Request struct for add_nextcloud_server
@@ -2311,9 +2311,16 @@ pub async fn add_nextcloud_server(
         return Err(AppError::forbidden("You are not authorized to access these user details"));
     }
 
+    // The poll endpoint has to be on the Nextcloud server named, and that server one Castaway may
+    // fetch from (as in initiate_nextcloud_login). Otherwise the 20-minute poll below would be a
+    // way to make this server POST to any address.
+    let base = crate::database::gpodder::nextcloud_base_url(&request.nextcloud_url)?;
+    crate::database::gpodder::ensure_fetchable(&base).await?;
+    crate::database::gpodder::ensure_same_host(&base, &request.poll_endpoint)?;
+
     // The current setup stays until the login completes; saving the Nextcloud target replaces it.
 
-    // Create a task for the Nextcloud authentication polling  
+    // Create a task for the Nextcloud authentication polling
     let task_id = state.task_manager.create_task("nextcloud_auth".to_string(), request.user_id).await?;
     
     // Start background polling task using TaskManager
@@ -2391,7 +2398,9 @@ async fn poll_for_auth_completion(
     task_manager: &crate::services::task_manager::TaskManager,
     task_id: &str
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    let client = reqwest::Client::new();
+    // Guarded and with a timeout: the endpoint was checked to be on the Nextcloud server, and
+    // the guard covers every redirect; a hung server fails a poll instead of pinning the task.
+    let client = crate::services::http::guarded_service_client();
     let payload = serde_json::json!({ "token": token });
     let timeout = std::time::Duration::from_secs(20 * 60); // 20 minutes timeout
     let start_time = std::time::Instant::now();

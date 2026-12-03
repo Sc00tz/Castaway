@@ -87,6 +87,23 @@ pub fn service_client() -> &'static reqwest::Client {
     &SERVICE_CLIENT
 }
 
+/// Calls to a server at an address a user typed in and whose reply is handed back to them (the
+/// Nextcloud login flow). Guarded like the feed clients: every DNS answer and redirect must be
+/// public or in ALLOWED_PRIVATE_NETWORKS, so the server can't be used to read internal services.
+static GUARDED_SERVICE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::services::url_guard::guarded_client_builder()
+        .user_agent(CASTAWAY_USER_AGENT)
+        .timeout(FEED_TIMEOUT)
+        .build()
+        .expect("guarded service HTTP client")
+});
+
+/// SSRF-guarded client with a 30s timeout for user-named servers (see [`GUARDED_SERVICE_CLIENT`]).
+/// Callers must run `ensure_safe_public_url_async` on the initial URL first.
+pub fn guarded_service_client() -> &'static reqwest::Client {
+    &GUARDED_SERVICE_CLIENT
+}
+
 /// Builder for clients that need their own state, e.g. a cookie jar per sync run.
 pub fn sync_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()

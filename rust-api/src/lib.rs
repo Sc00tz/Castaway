@@ -93,6 +93,27 @@ pub fn openapi_router() -> OpenApiRouter<AppState> {
         .nest("/ws", OpenApiRouter::from(create_websocket_routes()))
 }
 
+/// Local podcasts' covers, the one part of the local-media folder served as plain files. The
+/// audio goes through `stream_episode`, which checks the caller's key; serving the whole folder
+/// here used to let anyone download it. Covers stay public because the apps load them in `<img>`
+/// tags, which can't send the key. Uploads are checked to be images (`add_local_podcast_artwork`)
+/// and these headers make sure a browser never runs one as a page on the API's origin.
+fn local_artwork_service() -> Router {
+    let dir = std::path::PathBuf::from(paths::local_media_dir()).join(handlers::local_podcast::ARTWORK_DIR);
+    Router::new()
+        .fallback_service(ServeDir::new(dir))
+        .layer(axum::middleware::from_fn(artwork_response_headers))
+}
+
+async fn artwork_response_headers(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::{header, HeaderValue};
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    response
+}
+
 pub fn create_app(state: AppState) -> Router {
     let (router, api) = openapi_router().split_for_parts();
     let spec = api.clone();
@@ -101,7 +122,10 @@ pub fn create_app(state: AppState) -> Router {
         // Routes/services that intentionally stay out of the API spec
         .route("/api/placeholder/{width}/{height}", get(handlers::proxy::placeholder_image))
         .merge(gpodder::router())
-        .nest_service("/api/local-media", ServeDir::new(paths::local_media_dir()))
+        .nest_service(
+            &format!("/api/local-media/{}", handlers::local_podcast::ARTWORK_DIR),
+            local_artwork_service(),
+        )
         // Raw spec for tooling/docs builds, plus the interactive Scalar UI at /api/docs
         .route("/api/openapi.json", get(move || {
             let spec = spec.clone();

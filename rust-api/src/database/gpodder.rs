@@ -1,11 +1,74 @@
 //! gpodder / Nextcloud sync settings.
 
 use super::*;
+use crate::services::http::{describe_error, guarded_service_client};
+use crate::services::url_guard::ensure_safe_public_url_async;
 
-// Nextcloud login data structure
+/// What Nextcloud's login flow v2 hands back, reduced to the three fields the apps use.
 #[derive(Debug, Clone)]
 pub struct NextcloudLoginData {
-    pub raw_response: serde_json::Value,
+    pub login_url: String,
+    pub poll_token: String,
+    pub poll_endpoint: String,
+}
+
+impl NextcloudLoginData {
+    /// In Nextcloud's own shape (`login`, `poll.token`, `poll.endpoint`), which the apps read.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "login": self.login_url,
+            "poll": { "token": self.poll_token, "endpoint": self.poll_endpoint },
+        })
+    }
+}
+
+/// A login flow reply is a few hundred bytes; anything bigger didn't come from that endpoint.
+const NEXTCLOUD_MAX_RESPONSE: usize = 64 * 1024;
+
+/// The address of a Nextcloud server as a user typed it: http(s), with a host, and nothing but a
+/// path. A query string, fragment or credentials would let the login path be appended to a URL of
+/// the caller's choosing.
+pub fn nextcloud_base_url(raw: &str) -> AppResult<url::Url> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| AppError::bad_request(format!("Invalid Nextcloud address: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request("The Nextcloud address must start with http:// or https://"));
+    }
+    if parsed.host_str().is_none() {
+        return Err(AppError::bad_request("The Nextcloud address has no host"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::bad_request(
+            "The Nextcloud address should be just the server, e.g. https://cloud.example.com",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Err unless `endpoint` is an http(s) URL on the same host as `base`. Nextcloud's poll endpoint
+/// is always on the Nextcloud server itself; anything else is a request to make this server talk
+/// to some other machine.
+pub fn ensure_same_host(base: &url::Url, endpoint: &str) -> AppResult<()> {
+    let parsed = url::Url::parse(endpoint).map_err(|e| AppError::bad_request(format!("Invalid poll endpoint: {e}")))?;
+    let same_host = match (parsed.host_str(), base.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    if matches!(parsed.scheme(), "http" | "https") && same_host {
+        Ok(())
+    } else {
+        Err(AppError::bad_request("The poll endpoint must be on the Nextcloud server"))
+    }
+}
+
+/// Refuse an address the server must not fetch from (private, loopback, link-local, metadata),
+/// with a pointer to the setting that allows a server on the user's own network.
+pub async fn ensure_fetchable(url: &url::Url) -> AppResult<()> {
+    ensure_safe_public_url_async(url.as_str()).await.map_err(|reason| {
+        AppError::bad_request(format!(
+            "Castaway won't connect to that address ({reason}). A server on your own network has to be listed in ALLOWED_PRIVATE_NETWORKS."
+        ))
+    })
 }
 
 // gPodder status structure - matches Python get_user_gpodder_status response
@@ -16,30 +79,51 @@ pub struct GpodderStatus {
 }
 
 impl DatabasePool {
-    // Initiate Nextcloud login - matches Python initiate_nextcloud_login function exactly
+    /// Start Nextcloud's login flow v2 at a server the user named. The address is checked against
+    /// the SSRF guard first and fetched with the guarded client, so neither it nor a redirect can
+    /// reach an internal service; and only the flow's own fields go back to the caller, never the
+    /// body as the server returned it.
     pub async fn initiate_nextcloud_login(&self, _user_id: i32, nextcloud_url: &str) -> AppResult<NextcloudLoginData> {
-        let client = reqwest::Client::new();
-        
-        // Call Nextcloud login flow v2 API
-        let login_url = format!("{}/index.php/login/v2", nextcloud_url.trim_end_matches('/'));
-        
-        let response = client
+        let base = nextcloud_base_url(nextcloud_url)?;
+        ensure_fetchable(&base).await?;
+
+        let login_url = format!("{}/index.php/login/v2", base.as_str().trim_end_matches('/'));
+        let mut response = guarded_service_client()
             .post(&login_url)
             .send()
             .await
-            .map_err(|e| AppError::internal(&format!("Failed to initiate Nextcloud login: {}", e)))?;
-        
+            .map_err(|e| AppError::external_error(format!("Could not reach Nextcloud: {}", describe_error(&e))))?;
+
         if !response.status().is_success() {
-            return Err(AppError::internal("Nextcloud login initiation failed"));
+            return Err(AppError::external_error(format!(
+                "Nextcloud login initiation failed (HTTP {})",
+                response.status().as_u16()
+            )));
         }
-        
-        let json: serde_json::Value = response.json().await
-            .map_err(|e| AppError::internal(&format!("Failed to parse Nextcloud response: {}", e)))?;
-        
-        // Return the raw JSON response from Nextcloud to match Python behavior
-        Ok(NextcloudLoginData {
-            raw_response: json,
-        })
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| AppError::external_error(format!("Failed to read the Nextcloud response: {e}")))?
+        {
+            if body.len() + chunk.len() > NEXTCLOUD_MAX_RESPONSE {
+                return Err(AppError::external_error("That address didn't answer like a Nextcloud server"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let json: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|e| AppError::external_error(format!("Failed to parse the Nextcloud response: {e}")))?;
+
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+        let (Some(login_url), Some(poll_token), Some(poll_endpoint)) =
+            (text(&json["login"]), text(&json["poll"]["token"]), text(&json["poll"]["endpoint"]))
+        else {
+            return Err(AppError::external_error("That address didn't answer like a Nextcloud server"));
+        };
+        ensure_same_host(&base, &poll_endpoint)?;
+
+        Ok(NextcloudLoginData { login_url, poll_token, poll_endpoint })
     }
 
     // Save Nextcloud credentials (from the login flow) as the user's sync target. The target save
@@ -314,5 +398,43 @@ impl DatabasePool {
                 Ok(true)
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_same_host, nextcloud_base_url};
+
+    #[test]
+    fn a_nextcloud_address_is_just_a_server() {
+        for ok in ["https://cloud.example.com", "https://cloud.example.com/nextcloud/", "http://127.0.0.1:8080", " https://cloud.example.com "] {
+            assert!(nextcloud_base_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ftp://cloud.example.com",
+            "cloud.example.com",
+            "https://cloud.example.com/?redirect=",
+            "https://cloud.example.com/#frag",
+            "https://user:secret@cloud.example.com",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(nextcloud_base_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_poll_endpoint_stays_on_the_nextcloud_host() {
+        let base = nextcloud_base_url("https://cloud.example.com").unwrap();
+        assert!(ensure_same_host(&base, "https://cloud.example.com/login/v2/poll").is_ok());
+        assert!(ensure_same_host(&base, "https://CLOUD.example.com/index.php/login/v2/poll").is_ok());
+        for bad in [
+            "https://evil.example.com/login/v2/poll",
+            "http://169.254.169.254/latest/meta-data/",
+            "gopher://cloud.example.com/",
+            "not a url",
+        ] {
+            assert!(ensure_same_host(&base, bad).is_err(), "{bad}");
+        }
     }
 }

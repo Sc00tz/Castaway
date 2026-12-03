@@ -26,6 +26,7 @@ mod migrations;
 mod local_media;
 mod mobile_contract;
 mod moved_feeds;
+mod nextcloud_login;
 mod now_playing;
 mod oidc;
 mod opml;
